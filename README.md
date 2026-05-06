@@ -1,0 +1,7 @@
+M_Calc为Excel的参数提取及仓位管理和实时股价信息计算代码；
+M_Format为Excel的单元格格式设置；
+M_Init为Excel不同Sheet页单元格初始化设置；
+M_PriceFeed为股票实时信息获取接口；
+M_Trade为股票仓位管理与交易流水交互逻辑代码；
+UF_AddTrade为股票仓位管理与交易流水交互页面代码；
+cstate为代码中的相关状态变量
