@@ -1,0 +1,216 @@
+'=== M_Format.bas ===
+Option Explicit
+
+'========================
+' 数字/日期格式 + 条件格式（正红负绿、零黑；正负加粗）
+'========================
+
+Public Sub ApplyFormats()
+    Dim wsP As Worksheet, wsS As Worksheet
+    Dim loPos As ListObject, loLed As ListObject, loA As ListObject
+
+    On Error Resume Next
+    Set wsP = ThisWorkbook.Worksheets("Portfolio")
+    Set wsS = ThisWorkbook.Worksheets("Settings")
+    On Error GoTo 0
+    If wsP Is Nothing Then
+        MsgBox "未找到 Portfolio 工作表。", vbExclamation
+        Exit Sub
+    End If
+
+    ' ===== 顶部总览 A3:I3 —— 数字/百分比格式 =====
+    With wsP
+        .Range("B3").NumberFormat = "0.00%"  ' 总仓位
+        .Range("E3").NumberFormat = "0.00%"  ' 总盈亏比
+        .Range("G3").NumberFormat = "0.00%"  ' 总持仓盈亏比
+        .Range("I3").NumberFormat = "0.00%"  ' 当日盈亏比
+
+        .Range("A3").NumberFormat = "#,##0.00" ' 总资产
+        .Range("C3").NumberFormat = "#,##0.00" ' 总市值
+        .Range("D3").NumberFormat = "#,##0.00" ' 总盈亏额
+        .Range("F3").NumberFormat = "#,##0.00" ' 总持仓盈亏额
+        .Range("H3").NumberFormat = "#,##0.00" ' 当日盈亏额
+    End With
+
+    ' ===== 持仓（tblPositions）—— 数字/百分比格式 =====
+    On Error Resume Next
+    Set loPos = wsP.ListObjects("tblPositions")
+    On Error GoTo 0
+    If Not loPos Is Nothing Then
+        SetColFmt loPos, "代码", "000000"
+        SetColFmt loPos, "名称", "@"
+        SetColFmt loPos, "仓位", "0.00%"
+        SetColFmt loPos, "持仓盈亏比", "0.00%"
+        SetColFmt loPos, "当日盈亏比", "0.00%"
+        SetColFmt loPos, "市值", "#,##0.00"
+        SetColFmt loPos, "持仓盈亏额", "#,##0.00"
+        SetColFmt loPos, "当日盈亏额", "#,##0.00"
+        SetColFmt loPos, "已盈亏额", "#,##0.00"
+        SetColFmt loPos, "成本价", "#,##0.000"
+        SetColFmt loPos, "市场价", "#,##0.000"
+        SetColFmt loPos, "持仓量", "#,##0"
+    End If
+
+    ' ===== 台账（tblLedger）—— 数字/百分比格式 =====
+    On Error Resume Next
+    Set loLed = wsP.ListObjects("tblLedger")
+    On Error GoTo 0
+    If Not loLed Is Nothing Then
+        SetColFmt loLed, "时间", "yyyy/mm/dd"
+        SetColFmt loLed, "代码", "000000"
+        SetColFmt loLed, "名称", "@"
+        SetColFmt loLed, "买入量", "#,##0"
+        SetColFmt loLed, "卖出量", "#,##0"
+        SetColFmt loLed, "买入单价", "#,##0.000"
+        SetColFmt loLed, "卖出单价", "#,##0.000"
+        SetColFmt loLed, "加仓价", "#,##0.000"
+        SetColFmt loLed, "减仓价", "#,##0.000"
+        SetColFmt loLed, "持仓盈亏额", "#,##0.00"
+        SetColFmt loLed, "已盈亏金额", "#,##0.00"
+        SetColFmt loLed, "持仓盈亏比", "0.00%"
+        SetColFmt loLed, "已盈亏比例", "0.00%"
+        SetColFmt loLed, "成本价", "#,##0.000"
+    End If
+
+    ' ===== 账户参数（Settings!tblAccounts）—— 数字/百分比格式 =====
+    If Not wsS Is Nothing Then
+        On Error Resume Next
+        Set loA = wsS.ListObjects("tblAccounts")
+        On Error GoTo 0
+        If Not loA Is Nothing Then
+            SetColFmt loA, "账号", "@"
+            SetColFmt loA, "初始资金", "#,##0.00"
+            SetColFmt loA, "佣金", "0.000000%"
+            SetColFmt loA, "佣金最低", "#,##0.00"
+            SetColFmt loA, "印花税", "0.00%"
+            SetColFmt loA, "过户费", "0.000%"
+            SetColFmt loA, "充钱", "#,##0.00"
+            SetColFmt loA, "提款", "#,##0.00"
+            SetColFmt loA, "可用现金", "#,##0.00"
+        End If
+    End If
+
+    ' ===== 条件格式（正红负绿、零黑；正负加粗） =====
+    ApplyColorRules_SignBold
+
+    MsgBox "已完成格式设置。", vbInformation
+End Sub
+
+
+'========================
+' 辅助：设置列数字格式（按列头中文名匹配）
+'========================
+Private Sub SetColFmt(lo As ListObject, headerText As String, fmt As String)
+    On Error GoTo SAFE_EXIT
+    Dim i As Long
+    For i = 1 To lo.ListColumns.Count
+        If StrComp(lo.ListColumns(i).name, headerText, vbTextCompare) = 0 Then
+            lo.ListColumns(i).Range.NumberFormat = fmt
+            Exit For
+        End If
+    Next i
+SAFE_EXIT:
+End Sub
+
+
+'========================
+' 条件格式实现（本模块内）
+'========================
+
+' 对单个区域应用：>0 红(粗体)；<0 绿(粗体)；=0 黑(常规)
+Private Sub ApplySignFontCF_ToRange(ByVal rng As Range)
+    If rng Is Nothing Then Exit Sub
+
+    On Error Resume Next
+    rng.FormatConditions.Delete   ' 仅清除该区域旧的条件格式，不影响数字格式
+    On Error GoTo 0
+
+    ' > 0：红色、加粗
+    With rng.FormatConditions.Add(Type:=xlCellValue, Operator:=xlGreater, Formula1:="=0")
+        .Font.Color = RGB(220, 0, 0)
+        .Font.Bold = True
+    End With
+
+    ' < 0：绿色、加粗
+    With rng.FormatConditions.Add(Type:=xlCellValue, Operator:=xlLess, Formula1:="=0")
+        .Font.Color = RGB(0, 176, 80)
+        .Font.Bold = True
+    End With
+
+    ' = 0：黑色、非加粗
+    With rng.FormatConditions.Add(Type:=xlCellValue, Operator:=xlEqual, Formula1:="=0")
+        .Font.Color = RGB(0, 0, 0)
+        .Font.Bold = False
+    End With
+End Sub
+
+' 取表内指定列的数据区（无数据时返回 Nothing）
+Private Function GetLODataRange(lo As ListObject, headerText As String) As Range
+    Dim i As Long
+    For i = 1 To lo.ListColumns.Count
+        If StrComp(lo.ListColumns(i).name, headerText, vbTextCompare) = 0 Then
+            Set GetLODataRange = lo.ListColumns(i).DataBodyRange
+            Exit Function
+        End If
+    Next i
+    Set GetLODataRange = Nothing
+End Function
+
+' 安全联合多个区域（用于单元格并集）
+Private Function UnionAll(ByVal rngBase As Range, ByVal rngAdd As Range) As Range
+    If rngBase Is Nothing Then
+        Set UnionAll = rngAdd
+    ElseIf rngAdd Is Nothing Then
+        Set UnionAll = rngBase
+    Else
+        Set UnionAll = Union(rngBase, rngAdd)
+    End If
+End Function
+
+' === 入口：把你的三大区域全部套上“正红负绿、零黑；正负加粗” ===
+Public Sub ApplyColorRules_SignBold()
+    Dim wsP As Worksheet
+    Dim loPos As ListObject, loLed As ListObject
+    Dim rngTop As Range, tmp As Range
+    Dim k As Long
+    Dim colsPos As Variant, colsLed As Variant
+
+    On Error Resume Next
+    Set wsP = ThisWorkbook.Worksheets("Portfolio")
+    If Not wsP Is Nothing Then
+        Set loPos = wsP.ListObjects("tblPositions")
+        Set loLed = wsP.ListObjects("tblLedger")
+    End If
+    On Error GoTo 0
+
+    ' 1) 顶部总览（单元格）：D3 总盈亏额、E3 总盈亏比、F3 总持仓盈亏额、G3 总持仓盈亏比、H3 当日盈亏额、I3 当日盈亏比
+    If Not wsP Is Nothing Then
+        Set rngTop = Nothing
+        Set rngTop = UnionAll(rngTop, wsP.Range("D3"))
+        Set rngTop = UnionAll(rngTop, wsP.Range("E3"))
+        Set rngTop = UnionAll(rngTop, wsP.Range("F3"))
+        Set rngTop = UnionAll(rngTop, wsP.Range("G3"))
+        Set rngTop = UnionAll(rngTop, wsP.Range("H3"))
+        Set rngTop = UnionAll(rngTop, wsP.Range("I3"))
+        Call ApplySignFontCF_ToRange(rngTop)
+    End If
+
+    ' 2) 持仓（tblPositions）：持仓盈亏额、持仓盈亏比、当日盈亏额、当日盈亏比
+    If Not loPos Is Nothing Then
+        colsPos = Array("持仓盈亏额", "持仓盈亏比", "当日盈亏额", "当日盈亏比")
+        For k = LBound(colsPos) To UBound(colsPos)
+            Set tmp = GetLODataRange(loPos, CStr(colsPos(k)))
+            If Not tmp Is Nothing Then ApplySignFontCF_ToRange tmp
+        Next k
+    End If
+
+    ' 3) 台账（tblLedger）：持仓盈亏额、持仓盈亏比、已盈亏金额、已盈亏比例
+    If Not loLed Is Nothing Then
+        colsLed = Array("持仓盈亏额", "持仓盈亏比", "已盈亏金额", "已盈亏比例")
+        For k = LBound(colsLed) To UBound(colsLed)
+            Set tmp = GetLODataRange(loLed, CStr(colsLed(k)))
+            If Not tmp Is Nothing Then ApplySignFontCF_ToRange tmp
+        Next k
+    End If
+End Sub
+

@@ -1,0 +1,13 @@
+' ==== 类模块：cstate ====
+Option Explicit
+
+Public Account As String
+Public Symbol As String
+Public name As String
+
+Public qty As Double           ' 当前累计持仓
+Public costBasis As Double     ' 对应成本金额（仅持仓部分）
+Public avgCost As Double       ' 加权平均成本
+Public realized As Double      ' 累计已实现盈亏（金额）
+Public SoldCostCum As Double   ' 累计已卖出的成本基数
+

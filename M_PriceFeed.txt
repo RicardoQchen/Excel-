@@ -1,0 +1,220 @@
+'=== M_PriceFeed.bas ===
+Option Explicit
+
+' 只用腾讯 qt.gtimg.cn；轻量缓存（秒）
+Private Const TTL_SEC As Double = 3#
+' 缓存：key → Array(raw As String, t As Double)
+Private TxCache As Object   ' late-bound Scripting.Dictionary
+
+'========================
+' 工具：代码规范化
+'========================
+' 标准化为 sh600519 / sz000001 / sh588000
+Private Function CNDetectSymbol(ByVal Symbol As String) As String
+    Dim s As String: s = LCase$(Trim$(CStr(Symbol)))
+    s = Replace(Replace(s, " ", ""), "-", "")
+
+    If left$(s, 2) = "sh" Or left$(s, 2) = "sz" Then
+        Dim d0 As String: d0 = ExtractDigits(Mid$(s, 3))
+        If Len(d0) = 0 Then Exit Function
+        If Len(d0) < 6 Then d0 = Right$("000000" & d0, 6) Else d0 = Right$(d0, 6)
+        CNDetectSymbol = left$(s, 2) & d0
+        Exit Function
+    End If
+
+    Dim d As String: d = ExtractDigits(s)
+    If Len(d) = 0 Then Exit Function
+    If Len(d) < 6 Then
+        d = Right$("000000" & d, 6)
+    ElseIf Len(d) > 6 Then
+        d = Right$(d, 6)
+    End If
+
+    Dim lead1 As String: lead1 = left$(d, 1)
+    Dim lead3 As String: lead3 = left$(d, 3)
+    If (lead1 = "6" Or lead1 = "5" Or lead1 = "9" Or lead3 = "688" Or lead3 = "689") Then
+        CNDetectSymbol = "sh" & d
+    Else
+        CNDetectSymbol = "sz" & d
+    End If
+End Function
+
+Private Function ExtractDigits(ByVal s As String) As String
+    Dim i As Long, ch As String, r As String
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        If ch Like "[0-9]" Then r = r & ch
+    Next i
+    ExtractDigits = r
+End Function
+
+Private Function TXExtractQuoted(ByVal line As String) As String
+    Dim p1 As Long, p2 As Long
+    p1 = InStr(1, line, """", vbBinaryCompare)
+    If p1 = 0 Then Exit Function
+    p2 = InStr(p1 + 1, line, """", vbBinaryCompare)
+    If p2 = 0 Then Exit Function
+    TXExtractQuoted = Mid$(line, p1 + 1, p2 - p1 - 1)
+End Function
+
+'========================
+' 缓存与 HTTP
+'========================
+' s_ 简洁接口（第二列即现价），带 3 秒缓存
+Private Function HttpGetTX_S(ByVal cnsym As String) As String
+    On Error GoTo FAIL
+    Dim key As String: key = "q=s_" & cnsym
+    Dim nowT As Double: nowT = Timer
+    If TxCache Is Nothing Then Set TxCache = CreateObject("Scripting.Dictionary")
+
+    If TxCache.Exists(key) Then
+        Dim kv
+        kv = TxCache(key) ' Array(raw As String, t As Double)
+        Dim age As Double: age = nowT - CDbl(kv(1))
+        If age < 0 Then age = age + 86400#        ' 跨午夜回绕修正
+        If age < TTL_SEC And Len(kv(0)) > 0 Then
+            HttpGetTX_S = kv(0): Exit Function
+        End If
+    End If
+
+    Dim url As String: url = "https://qt.gtimg.cn/q=s_" & cnsym
+    Dim s As Object
+    Set s = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    s.SetTimeouts 4000, 4000, 4000, 7000
+    ' 如无必要不忽略证书（更安全）
+    ' s.setOption 2, 13056
+    s.Open "GET", url, False
+    s.SetRequestHeader "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Excel-VBA"
+    s.SetRequestHeader "Referer", "https://qt.gtimg.cn/"
+    s.Send
+    If s.Status = 200 Then
+        HttpGetTX_S = s.responseText
+        TxCache(key) = Array(HttpGetTX_S, nowT)
+    Else
+        HttpGetTX_S = ""
+    End If
+    Exit Function
+FAIL:
+    HttpGetTX_S = ""
+End Function
+
+' q= 全量接口，带 3 秒缓存
+Private Function HttpGetTX_Full(ByVal cnsym As String) As String
+    On Error GoTo FAIL
+    Dim key As String: key = "q=" & cnsym
+    Dim nowT As Double: nowT = Timer
+    If TxCache Is Nothing Then Set TxCache = CreateObject("Scripting.Dictionary")
+
+    If TxCache.Exists(key) Then
+        Dim kv
+        kv = TxCache(key)
+        Dim age As Double: age = nowT - CDbl(kv(1))
+        If age < 0 Then age = age + 86400#
+        If age < TTL_SEC And Len(kv(0)) > 0 Then
+            HttpGetTX_Full = kv(0): Exit Function
+        End If
+    End If
+
+    Dim url As String: url = "https://qt.gtimg.cn/" & key
+    Dim s As Object
+    Set s = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    s.SetTimeouts 4000, 4000, 4000, 7000
+    ' s.setOption 2, 13056
+    s.Open "GET", url, False
+    s.SetRequestHeader "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Excel-VBA"
+    s.SetRequestHeader "Referer", "https://stockapp.finance.qq.com"
+    s.Send
+    If s.Status = 200 Then
+        HttpGetTX_Full = s.responseText
+        TxCache(key) = Array(HttpGetTX_Full, nowT)
+    Else
+        HttpGetTX_Full = ""
+    End If
+    Exit Function
+FAIL:
+    HttpGetTX_Full = ""
+End Function
+
+'========================
+' 对外函数
+'========================
+Public Function QuoteField(Symbol As String, fieldIndex As Long) As Variant
+    Dim cnsym As String: cnsym = CNDetectSymbol(Symbol)
+    If Len(cnsym) = 0 Then QuoteField = CVErr(xlErrNA): Exit Function
+
+    Dim raw As String: raw = HttpGetTX_Full(cnsym)
+    If Len(raw) = 0 Then QuoteField = CVErr(xlErrNA): Exit Function
+
+    Dim s As String: s = TXExtractQuoted(raw)
+    If Len(s) = 0 Then QuoteField = CVErr(xlErrNA): Exit Function
+
+    Dim a As Variant: a = Split(s, "~")
+    If fieldIndex < LBound(a) Or fieldIndex > UBound(a) Then
+        QuoteField = CVErr(xlErrNA)
+    Else
+        Dim v As String: v = Trim$(a(fieldIndex))
+        If IsNumeric(Replace(v, ",", "")) Then
+            QuoteField = CDbl(Replace(v, ",", ""))
+        Else
+            QuoteField = v
+        End If
+    End If
+End Function
+
+Public Function QuotePrice(ByVal Symbol As String) As Double
+    On Error GoTo QUIT
+    Dim cnsym As String: cnsym = CNDetectSymbol(Symbol)
+    If Len(cnsym) = 0 Then Exit Function
+
+    ' 优先 s_ 简洁接口
+    Dim raw As String: raw = HttpGetTX_S(cnsym)
+    If Len(raw) > 0 Then
+        Dim inner As String: inner = TXExtractQuoted(raw)
+        If Len(inner) > 0 Then
+            Dim parts() As String: parts = Split(inner, ",")
+            If UBound(parts) >= 1 Then
+                If IsNumeric(parts(1)) Then
+                    QuotePrice = CDbl(parts(1))
+                    Exit Function
+                End If
+            End If
+        End If
+    End If
+
+    ' 回退：全量接口常见第 3 位为现价
+    Dim v As Variant: v = QuoteField(Symbol, 3)
+    If Not IsError(v) And IsNumeric(v) Then QuotePrice = CDbl(v)
+QUIT:
+End Function
+
+Public Function PrevClose(ByVal Symbol As String) As Double
+    On Error GoTo QUIT
+    Dim v As Variant
+    v = QuoteField(Symbol, 4) ' 腾讯 q= 常见第 4 位为昨收
+    If Not IsError(v) And IsNumeric(v) Then PrevClose = CDbl(v)
+QUIT:
+End Function
+
+' ========== 刷新工具 ==========
+Public Sub QuotesClearCache()
+    On Error Resume Next
+    If Not TxCache Is Nothing Then Set TxCache = Nothing
+End Sub
+
+Public Sub QuotesRefreshWorkbook()
+    Dim t As Double: t = Timer
+    On Error GoTo FIN
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    Application.Calculation = xlCalculationManual
+
+    QuotesClearCache
+    Application.CalculateFull
+
+FIN:
+    Application.StatusBar = "行情已刷新，用时 " & Format(Timer - t, "0.00") & " 秒"
+    Application.ScreenUpdating = True
+    Application.EnableEvents = True
+    Application.Calculation = xlCalculationAutomatic
+End Sub
+

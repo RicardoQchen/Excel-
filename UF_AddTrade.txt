@@ -1,0 +1,267 @@
+'=== UF_AddTrade：两页切换（买入/减仓）+ 自动展示买入价 + 条件筛选 + 减仓写回 ===
+Option Explicit
+
+Private Const MODE_BUY As Integer = 0
+Private Const MODE_REDUCE As Integer = 1
+Private m_Mode As Integer
+
+' 窗体尺寸（可按需调整）
+Private Const DESIGN_W As Single = 240
+Private Const DESIGN_H As Single = 340
+
+Private Sub UserForm_Initialize()
+    ' ---- 尺寸与缩放（避免DPI改尺寸） ----
+    On Error Resume Next
+    Me.Zoom = 100
+    On Error GoTo 0
+    Me.StartUpPosition = 0
+    Me.width = DESIGN_W
+    Me.height = DESIGN_H
+    CenterForm Me
+
+    ' 控件稳定化
+    Dim ctl As MSForms.Control
+    For Each ctl In Me.Controls
+        Select Case TypeName(ctl)
+            Case "Label"
+                Dim lbl As MSForms.Label
+                Set lbl = ctl
+                lbl.AutoSize = False
+            Case "ListBox"
+                Dim lb As MSForms.ListBox
+                Set lb = ctl
+                lb.IntegralHeight = False
+            Case "ComboBox"
+                Dim cb As MSForms.ComboBox
+                Set cb = ctl
+                cb.Style = fmStyleDropDownList
+        End Select
+    Next ctl
+
+    ' ---- 业务初始化 ----
+    Me.caption = "小跌小加，大跌大加"
+    LoadAccountsToComboBox tbAcct  ' 来自 M_Trade
+    If tbAcct.ListCount > 0 Then tbAcct.ListIndex = 0
+
+    ' 默认进入买入页
+    SetMode MODE_BUY
+
+    ' 清空输入
+    tbCode.Text = ""
+    tbQty.Text = ""
+    tbPrice.Text = ""
+    tbSellPrice.Text = ""
+    tbBuyPriceView.Text = ""
+
+    tbCode.SetFocus
+    
+   
+End Sub
+
+Private Sub UserForm_Activate()
+    ' 某些环境激活后会二次缩放，这里固化一次
+    On Error Resume Next
+    Me.Zoom = 100
+    On Error GoTo 0
+    Me.width = DESIGN_W
+    Me.height = DESIGN_H
+    CenterForm Me
+End Sub
+
+' 居中到Excel可用区域
+Private Sub CenterForm(frm As Object)
+    Dim w As Single, h As Single
+    w = Application.UsableWidth
+    h = Application.UsableHeight
+    frm.left = (w - frm.width) / 2
+    frm.top = (h - frm.height) / 2
+End Sub
+
+'================== 页面切换 ==================
+Private Sub btnSwitchMode_Click()
+    If m_Mode = MODE_BUY Then
+        SetMode MODE_REDUCE
+    Else
+        SetMode MODE_BUY
+    End If
+End Sub
+
+Private Sub SetMode(ByVal newMode As Integer)
+    m_Mode = newMode
+    Dim isBuy As Boolean: isBuy = (newMode = MODE_BUY)
+
+    fraBuy.Visible = isBuy
+    fraReduce.Visible = Not isBuy
+
+    If isBuy Then
+        btnSwitchMode.caption = "买入→[减仓]"
+        tbCode.SetFocus
+    Else
+        btnSwitchMode.caption = "减仓→[买入]"
+        ' 每次进入减仓页都按当前账号刷新“持仓股票”
+        RefreshReducePage
+    End If
+End Sub
+
+'================== 买入页：加仓 ==================
+Private Sub btnAdd_Click()
+    Dim code As String, acct As String
+    Dim qty As Double, price As Double
+
+    ' 基础校验
+    code = Trim$(tbCode.Text)
+    If Len(code) = 0 Then MsgBox "股票代码必填", vbExclamation: tbCode.SetFocus: Exit Sub
+
+    If Not IsNumeric(tbQty.Text) Then MsgBox "买入数量无效", vbExclamation: tbQty.SetFocus: Exit Sub
+    qty = CDbl(tbQty.Text): If qty <= 0 Then MsgBox "买入数量必须 > 0", vbExclamation: tbQty.SetFocus: Exit Sub
+
+    If Not IsNumeric(tbPrice.Text) Then MsgBox "买入价格无效", vbExclamation: tbPrice.SetFocus: Exit Sub
+    price = CDbl(tbPrice.Text): If price <= 0 Then MsgBox "买入价格必须 > 0", vbExclamation: tbPrice.SetFocus: Exit Sub
+
+    If tbAcct.ListIndex >= 0 Then acct = tbAcct.List(tbAcct.ListIndex) Else acct = "默认"
+
+    ' 写入买入交易（M_Trade.AddTrade_WriteRow）
+    If AddTrade_WriteRow(code, qty, price, acct) Then
+        tbCode.Text = "": tbQty.Text = "": tbPrice.Text = ""
+        tbCode.SetFocus
+    End If
+End Sub
+
+'================== 减仓页：联动与操作 ==================
+Private Sub RefreshReducePage()
+    On Error Resume Next
+    cbHoldName.Clear
+    cbBuyTime.Clear
+    tbBuyPriceView.Text = ""
+    tbSellPrice.Text = ""
+    On Error GoTo 0
+
+    Dim acct As String
+    If tbAcct.ListIndex >= 0 Then acct = tbAcct.List(tbAcct.ListIndex) Else acct = "默认"
+
+    ' 加载“持仓股票（名称）”——只取未卖出的买入流水（M_Trade.LoadOpenHoldingNames）
+    LoadOpenHoldingNames acct, cbHoldName
+    If cbHoldName.ListCount > 0 Then
+        cbHoldName.ListIndex = 0
+        ' 触发下一级联动并自动预览买入价
+        cbHoldName_Change
+    End If
+End Sub
+
+Private Sub tbAcct_Change()
+    ' 切到减仓页时，账号改变需要刷新名称清单
+    If m_Mode = MODE_REDUCE Then RefreshReducePage
+End Sub
+
+Private Sub cbHoldName_Change()
+    ' 选择某名称后，按规则加载其“购买时间”下拉，并自动展示买入价
+    On Error Resume Next
+    cbBuyTime.Clear
+    tbBuyPriceView.Text = ""
+    tbSellPrice.Text = ""
+    On Error GoTo 0
+
+    If cbHoldName.ListIndex < 0 Then Exit Sub
+
+    Dim acct As String, nm As String
+    If tbAcct.ListIndex >= 0 Then acct = tbAcct.List(tbAcct.ListIndex) Else acct = "默认"
+    nm = cbHoldName.List(cbHoldName.ListIndex)
+
+    LoadOpenBuyTimes acct, nm, cbBuyTime   ' M_Trade.LoadOpenBuyTimes
+    If cbBuyTime.ListCount > 0 Then
+        cbBuyTime.ListIndex = 0
+        ' 自动显示买入价
+        UpdateBuyPricePreview
+    End If
+End Sub
+
+Private Sub cbBuyTime_Change()
+    ' 切换购买时间时，自动更新买入价展示
+    UpdateBuyPricePreview
+End Sub
+
+' —— 自动展示买入单价（无须按钮）
+Private Sub UpdateBuyPricePreview()
+    tbBuyPriceView.Text = ""
+    If cbHoldName.ListIndex < 0 Or cbBuyTime.ListIndex < 0 Then Exit Sub
+
+    Dim acct As String, nm As String
+    Dim rowKey As Long, price As Variant
+
+    If tbAcct.ListIndex >= 0 Then acct = tbAcct.List(tbAcct.ListIndex) Else acct = "默认"
+    nm = cbHoldName.List(cbHoldName.ListIndex)
+
+    ' 从“购买时间”下拉的隐藏列（第2列，索引1）取出行号键
+    rowKey = CLng(val(cbBuyTime.List(cbBuyTime.ListIndex, 1)))
+
+    price = GetBuyPrice_ByRowKey(acct, nm, rowKey) ' 新函数（M_Trade）
+    If Not (IsError(price) Or IsEmpty(price)) Then
+        tbBuyPriceView.Text = CStr(price)
+    Else
+        tbBuyPriceView.Text = ""
+    End If
+End Sub
+
+
+Private Sub btnReduce_Click()
+    ' 把卖出价格写入“卖出单价”，并把该行“买入量”复制到“卖出量”，然后重算
+    If cbHoldName.ListIndex < 0 Or cbBuyTime.ListIndex < 0 Then
+        MsgBox "请先选择【持仓股票】与【购买时间】", vbExclamation
+        Exit Sub
+    End If
+    If Not IsNumeric(tbSellPrice.Text) Then
+        MsgBox "卖出价格无效", vbExclamation
+        tbSellPrice.SetFocus
+        Exit Sub
+    End If
+    Dim sellP As Double: sellP = CDbl(tbSellPrice.Text)
+    If sellP <= 0 Then
+        MsgBox "卖出价格必须 > 0", vbExclamation
+        tbSellPrice.SetFocus
+        Exit Sub
+    End If
+
+    Dim acct As String, nm As String, dKey As String, ok As Boolean, rowKey As Long
+    If tbAcct.ListIndex >= 0 Then acct = tbAcct.List(tbAcct.ListIndex) Else acct = "默认"
+    nm = cbHoldName.List(cbHoldName.ListIndex)
+    rowKey = CLng(val(cbBuyTime.List(cbBuyTime.ListIndex, 1)))
+
+    ok = ReduceOpenLot_WriteBack_ByRowKey(acct, nm, rowKey, sellP) ' M_Trade.ReduceOpenLot_WriteBack
+    If ok Then
+        'MsgBox "已写入减仓（卖出量=买入量，卖出单价=输入值），并已重算。", vbInformation
+        ' 刷新当前页面内容，可能该笔已不再符合“未卖出”的过滤条件
+        RefreshReducePage
+    Else
+        MsgBox "写入失败：未找到匹配流水或列名不一致。", vbCritical
+    End If
+End Sub
+
+Private Sub btnCancel_Click()
+    Me.Hide
+End Sub
+
+'================== 数字输入限制（0-9/小数点/退格） ==================
+Private Sub tbQty_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    AllowNumericKeyPress KeyAscii, tbQty
+End Sub
+Private Sub tbPrice_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    AllowNumericKeyPress KeyAscii, tbPrice
+End Sub
+Private Sub tbSellPrice_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    AllowNumericKeyPress KeyAscii, tbSellPrice
+End Sub
+
+Private Sub AllowNumericKeyPress(ByRef KeyAscii As MSForms.ReturnInteger, ByVal tb As MSForms.TextBox)
+    Dim ch As Integer: ch = KeyAscii
+    Select Case ch
+        Case 8 'Backspace
+        Case 46 '"."
+            If InStr(1, tb.Text, ".") > 0 Then KeyAscii = 0
+        Case 48 To 57 '0–9
+        Case Else
+            KeyAscii = 0
+    End Select
+End Sub
+
+
+

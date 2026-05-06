@@ -1,0 +1,800 @@
+'=== M_Calc.bas ===
+Option Explicit
+
+' —— 仅用于“费用”的四舍五入（保留 2 位）；其它任何地方均不要使用 Round —— '
+Private Function FeeRound2(ByVal x As Double) As Double
+    ' 使用 Excel 的 ROUND，符合标准“四舍五入”
+    FeeRound2 = Application.WorksheetFunction.Round(x, 2)
+End Function
+
+' ===== 入口：一键重算 =====
+Public Sub RecalcAll()
+    Dim wsP As Worksheet, wsS As Worksheet
+    Dim loLed As ListObject, loPos As ListObject
+    On Error GoTo FAIL
+
+    Set wsP = ThisWorkbook.Worksheets("Portfolio")
+    Set wsS = ThisWorkbook.Worksheets("Settings")
+    Set loPos = wsP.ListObjects("tblPositions")
+    Set loLed = wsP.ListObjects("tblLedger")
+
+    If loLed Is Nothing Or loLed.DataBodyRange Is Nothing Then
+        MsgBox "交易流水为空，请先录入至少一行。", vbInformation
+        Exit Sub
+    End If
+
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+
+    ' 1) 读取 Settings：账号参数与初始资金/充钱/提款
+    Dim commByAcct As Object, minCommByAcct As Object
+    Dim stampByAcct As Object, transByAcct As Object, cashByAcct As Object
+    Dim depByAcct As Object, wdrByAcct As Object
+    
+    Set commByAcct = CreateObject("Scripting.Dictionary")
+    Set minCommByAcct = CreateObject("Scripting.Dictionary")
+    Set stampByAcct = CreateObject("Scripting.Dictionary")
+    Set transByAcct = CreateObject("Scripting.Dictionary")
+    Set cashByAcct = CreateObject("Scripting.Dictionary") ' 初始资金
+    Set depByAcct = CreateObject("Scripting.Dictionary")  ' 充钱
+    Set wdrByAcct = CreateObject("Scripting.Dictionary")  ' 提款
+    LoadAccounts wsS, commByAcct, minCommByAcct, stampByAcct, transByAcct, cashByAcct, depByAcct, wdrByAcct
+
+    ' 2) 重算流水，构建状态与账号现金流
+    Dim stateMap As Object, acctCF As Object
+    Set stateMap = CreateObject("Scripting.Dictionary")
+    Set acctCF = CreateObject("Scripting.Dictionary")
+    RecalcLedgerBody loLed, stateMap, acctCF, commByAcct, minCommByAcct, stampByAcct, transByAcct
+
+    ' 3) 生成“按 账号+股票”持仓（隐藏多余行，保留底部少量空白）
+    Dim availByAcct As Object
+    Set availByAcct = CreateObject("Scripting.Dictionary")
+    BuildPositions_ByAcctSymbol loPos, loLed, cashByAcct, acctCF, 1, depByAcct, wdrByAcct, availByAcct
+
+    ' 4) 汇总总账户分析（写入 A3:I3）——使用“可用现金”口径
+    ' BuildTotalSummary wsP, stateMap, cashByAcct, availByAcct
+BuildTotalSummary wsP, stateMap, cashByAcct, availByAcct, acctCF
+
+    ' 5) 把可用现金写回 Settings!tblAccounts[可用现金] 并锁定该列
+    WriteAvailableCashToSettings wsS, availByAcct
+
+    Application.ScreenUpdating = True
+    Application.EnableEvents = True
+    MsgBox "永远满仓 永远热泪盈眶", vbInformation
+    Exit Sub
+
+FAIL:
+    Application.ScreenUpdating = True
+    Application.EnableEvents = True
+    MsgBox "RecalcAll 错误：" & Err.Description, vbCritical
+End Sub
+
+' ===== Settings 读取：tblAccounts =====
+Private Sub LoadAccounts(wsS As Worksheet, _
+    commByAcct As Object, minCommByAcct As Object, _
+    stampByAcct As Object, transByAcct As Object, _
+    cashByAcct As Object, depByAcct As Object, wdrByAcct As Object)
+
+    Dim lo As ListObject
+    Set lo = wsS.ListObjects("tblAccounts")
+    If lo Is Nothing Or lo.DataBodyRange Is Nothing Then Exit Sub
+
+    Dim cAcct&, cCash&, cComm&, cMinComm&, cStamp&, cTrans&, cDep&, cWdr&, r As Long, n As Long, arr
+    cAcct = colIndex(lo, "账号")
+    cCash = colIndex(lo, "初始资金")
+    cComm = colIndex(lo, "佣金")
+    cMinComm = colIndex(lo, "佣金最低")
+    cStamp = colIndex(lo, "印花税")
+    cTrans = colIndex(lo, "过户费")
+    cDep = colIndex(lo, "充钱")
+    cWdr = colIndex(lo, "提款")
+
+    arr = lo.DataBodyRange.Value
+    n = UBound(arr, 1)
+    For r = 1 To n
+        Dim acct As String: acct = Trim$(CStr(arr(r, cAcct)))
+        If acct <> "" Then
+            cashByAcct(acct) = NzD(arr(r, cCash))   ' 初始资金（不四舍五入）
+            commByAcct(acct) = NzD(arr(r, cComm))
+            minCommByAcct(acct) = NzD(arr(r, cMinComm))
+            stampByAcct(acct) = NzD(arr(r, cStamp))
+            transByAcct(acct) = NzD(arr(r, cTrans))
+            depByAcct(acct) = NzD(arr(r, cDep))     ' 充钱（不四舍五入）
+            wdrByAcct(acct) = NzD(arr(r, cWdr))     ' 提款（不四舍五入）
+        End If
+    Next r
+End Sub
+
+' ===== 交易流水重算（本笔口径写回台账；累计口径用于内部状态）=====
+' 列：时间, 代码, 名称, 买入量, 买入单价, 成本价, 持仓盈亏额, 持仓盈亏比,
+'     加仓价, 减仓价, 卖出量, 卖出单价, 已盈亏金额, 已盈亏比例, 账号
+Private Sub RecalcLedgerBody(lo As ListObject, stateMap As Object, acctCF As Object, _
+    commByAcct As Object, minCommByAcct As Object, _
+    stampByAcct As Object, transByAcct As Object)
+
+    ' 声明交易金额、佣金等计算变量
+    Dim amtBuy As Double
+    Dim amtSell As Double
+    Dim buyComm As Double
+    Dim buyTrans As Double
+    Dim sellComm As Double
+    Dim sellStamp As Double
+    Dim sellTrans As Double
+    Dim pnl As Double ' 已盈亏金额（不四舍五入）
+
+    ' 列索引
+    Dim cTime&, cSym&, cName&, cBuyQ&, cBuyP&, cCost&, cUP&, cUPct&, cAddP&, cRedP&, cSellQ&, cSellP&, cRPnl&, cRPct&, cAcct&
+    cTime = colIndex(lo, "时间")
+    cSym = colIndex(lo, "代码")
+    cName = colIndex(lo, "名称")
+    cBuyQ = colIndex(lo, "买入量")
+    cBuyP = colIndex(lo, "买入单价")
+    cCost = colIndex(lo, "成本价")
+    cUP = colIndex(lo, "持仓盈亏额")
+    cUPct = colIndex(lo, "持仓盈亏比")
+    cAddP = colIndex(lo, "加仓价")
+    cRedP = colIndex(lo, "减仓价")
+    cSellQ = colIndex(lo, "卖出量")
+    cSellP = colIndex(lo, "卖出单价")
+    cRPnl = colIndex(lo, "已盈亏金额")
+    cRPct = colIndex(lo, "已盈亏比例")
+    cAcct = colIndex(lo, "账号")
+
+    Dim rngBody As Range, arr, n As Long, i As Long
+    Set rngBody = lo.DataBodyRange
+    If rngBody Is Nothing Then Exit Sub
+    arr = rngBody.Value
+    n = UBound(arr, 1)
+
+    Dim acct$, sym$, nm$
+    Dim bq#, bp#, sq#, sp#
+    Dim key$
+    Dim st As cstate
+
+    For i = 1 To n
+        ' 读入
+        acct = Trim$(CStr(arr(i, cAcct))): If acct = "" Then acct = "默认"
+        sym = Trim$(CStr(arr(i, cSym))): If sym = "" Then GoTo WRITE_BACK
+        nm = Trim$(CStr(arr(i, cName)))
+        bq = NzD(arr(i, cBuyQ)): bp = NzD(arr(i, cBuyP))
+        sq = NzD(arr(i, cSellQ)): sp = NzD(arr(i, cSellP))
+
+        key = acct & "|" & sym
+        If stateMap.Exists(key) Then
+            Set st = stateMap(key)
+        Else
+            Set st = New cstate
+            st.Account = acct: st.Symbol = sym: st.name = nm
+            stateMap.Add key, st
+        End If
+
+        ' 费率参数
+        Dim rComm As Double, rStamp As Double, rTrans As Double, minComm As Double
+        rComm = NzD(DictGetD(commByAcct, acct))
+        rStamp = NzD(DictGetD(stampByAcct, acct))
+        rTrans = NzD(DictGetD(transByAcct, acct))
+        minComm = NzD(DictGetD(minCommByAcct, acct))
+
+        ' —— 准备本笔“展示用成本价”
+        Dim rowCost As Variant: rowCost = Empty
+        Dim avgBeforeSell As Double: avgBeforeSell = st.avgCost
+        
+        ' 实时价（不四舍五入）
+        Dim mktPx As Double: mktPx = NzD(QuotePrice(sym))
+        
+        If bq > 0 And bp > 0 Then
+            ' ===== 买入行：成本价口径 =====
+            ' 1. 买入佣金与过户费（仅费用四舍五入）
+            amtBuy = bp * bq
+            buyComm = Application.WorksheetFunction.Max(amtBuy * rComm, minComm)
+            buyComm = FeeRound2(buyComm)
+            buyTrans = FeeRound2(amtBuy * rTrans)
+      
+            ' 2. 预卖出费用（估值用实时价或退回买入价；仅费用四舍五入）
+            Dim sellPxEst As Double: sellPxEst = IIf(mktPx > 0, mktPx, bp)
+            amtSell = sellPxEst * bq
+            sellComm = Application.WorksheetFunction.Max(amtSell * rComm, minComm)
+            sellComm = FeeRound2(sellComm)
+            sellStamp = FeeRound2(amtSell * rStamp)
+            sellTrans = FeeRound2(amtSell * rTrans)
+        
+            ' 3. 总成本价（不四舍五入；但所含费用已各自四舍五入）
+            Dim totalCost As Double
+            totalCost = amtBuy + buyComm + buyTrans + sellComm + sellStamp + sellTrans
+            rowCost = totalCost / bq
+            arr(i, cCost) = rowCost
+        
+        ElseIf sq > 0 And sp > 0 Then
+            ' 卖出行：若无成本，则用卖出前均价
+            If Not IsEmpty(arr(i, cCost)) And Trim$(CStr(arr(i, cCost))) <> "" Then
+                rowCost = CDbl(arr(i, cCost))
+            ElseIf avgBeforeSell > 0 Then
+                rowCost = avgBeforeSell
+                arr(i, cCost) = rowCost
+            Else
+                arr(i, cCost) = Empty
+            End If
+        
+        Else
+            arr(i, cCost) = Empty
+        End If
+
+        ' —— 台账“本笔”展示字段
+        If sq > 0 And sp > 0 Then
+            ' 行内买卖与费用（仅费用四舍五入）
+            Dim rpBuyAmt As Double, rpSellAmt As Double
+            Dim rpBuyFee As Double, rpSellFee As Double
+            Dim rpPnl As Double
+        
+            rpBuyAmt = bp * bq
+            rpSellAmt = sp * sq
+        
+            rpBuyFee = Application.WorksheetFunction.Max(rpBuyAmt * rComm, minComm)
+            rpBuyFee = FeeRound2(rpBuyFee) + FeeRound2(rpBuyAmt * rTrans)
+        
+            rpSellFee = Application.WorksheetFunction.Max(rpSellAmt * rComm, minComm)
+            rpSellFee = FeeRound2(rpSellFee) + FeeRound2(rpSellAmt * rStamp) + FeeRound2(rpSellAmt * rTrans)
+                                    
+            rpPnl = rpSellAmt - rpBuyAmt - rpBuyFee - rpSellFee
+        
+            ' 卖出类行：不显示未实现，只写“已盈亏金额/比例”
+            arr(i, cUP) = Empty
+            arr(i, cUPct) = Empty
+            arr(i, cRPnl) = rpPnl
+            If rpBuyAmt > 0 Then
+                arr(i, cRPct) = rpPnl / rpBuyAmt
+            Else
+                arr(i, cRPct) = Empty
+            End If
+        
+        ElseIf (bq > 0 And bp > 0) And (sq <= 0 Or sp <= 0) Then
+            ' 仅买入：基于成本价与实时价（不四舍五入）
+            arr(i, cRPnl) = Empty: arr(i, cRPct) = Empty
+            If Not IsEmpty(rowCost) And rowCost > 0 And mktPx > 0 Then
+                Dim pnlBuyU As Double: pnlBuyU = (mktPx - rowCost) * bq
+                Dim pctBuyU As Double: pctBuyU = (mktPx / rowCost) - 1#
+                arr(i, cUP) = pnlBuyU: arr(i, cUPct) = pctBuyU
+            Else
+                arr(i, cUP) = Empty: arr(i, cUPct) = Empty
+            End If
+        
+        Else
+            ' 其他：清空
+            arr(i, cUP) = Empty: arr(i, cUPct) = Empty
+            arr(i, cRPnl) = Empty: arr(i, cRPct) = Empty
+        End If
+
+        ' —— 内部累计（含费口径；仅费用做四舍五入）
+        ' 买入
+        If bq > 0 And bp > 0 Then
+            Dim amtB As Double: amtB = bp * bq
+            Dim feeCommB As Double: feeCommB = Application.WorksheetFunction.Max(amtB * rComm, minComm)
+            feeCommB = FeeRound2(feeCommB)
+            Dim feeTransB As Double: feeTransB = FeeRound2(amtB * rTrans)
+            AddAcctCF acctCF, acct, -(amtB + feeCommB + feeTransB)
+            st.costBasis = st.costBasis + (amtB + feeCommB + feeTransB)
+            st.qty = st.qty + bq
+            If st.qty > 0 Then st.avgCost = st.costBasis / st.qty Else st.avgCost = 0
+        End If
+        ' 卖出（★处理轻度超卖）
+        If sq > 0 And sp > 0 Then
+            If sq > st.qty Then sq = st.qty
+            Dim amtS As Double: amtS = sp * sq
+            Dim feeCommS As Double: feeCommS = Application.WorksheetFunction.Max(amtS * rComm, minComm)
+            feeCommS = FeeRound2(feeCommS)
+            Dim feeStampS As Double: feeStampS = FeeRound2(amtS * rStamp)
+            Dim feeTransS As Double: feeTransS = FeeRound2(amtS * rTrans)
+            Dim netIn As Double: netIn = amtS - (feeCommS + feeStampS + feeTransS)
+            AddAcctCF acctCF, acct, netIn
+
+            If sq > 0 And avgBeforeSell > 0 Then
+                st.realized = st.realized + ((netIn / sq - avgBeforeSell) * sq)
+                st.SoldCostCum = st.SoldCostCum + (avgBeforeSell * sq)
+            End If
+            st.qty = st.qty - sq
+            st.costBasis = st.avgCost * st.qty
+            If st.qty = 0 Then st.costBasis = 0: st.avgCost = 0
+        End If
+
+WRITE_BACK:
+    Next i
+
+    ' 批量写回
+    rngBody.Value = arr
+End Sub
+
+' ===== 按“账号+股票”口径构建持仓（只隐藏，不改表高）=====
+Private Sub BuildPositions_ByAcctSymbol( _
+    loPos As ListObject, _
+    loLed As ListObject, _
+    cashByAcct As Object, _
+    acctCF As Object, _
+    ByVal Gap As Long, _
+    depByAcct As Object, _
+    wdrByAcct As Object, _
+    availByAcct As Object)
+
+    If loPos Is Nothing Or loPos.DataBodyRange Is Nothing Then Exit Sub
+    If loLed Is Nothing Or loLed.DataBodyRange Is Nothing Then
+        On Error Resume Next
+        loPos.DataBodyRange.ClearContents
+        On Error GoTo 0
+        Exit Sub
+    End If
+    If Gap < 0 Then Gap = 0
+
+    Dim cTime&, cSym&, cName&, cBuyQ&, cBuyP&, cCost&, cUP&, cSellQ&, cSellP&, cRPnl&, cAcct&
+    cTime = colIndex(loLed, "时间")
+    cSym = colIndex(loLed, "代码")
+    cName = colIndex(loLed, "名称")
+    cBuyQ = colIndex(loLed, "买入量")
+    cBuyP = colIndex(loLed, "买入单价")
+    cCost = colIndex(loLed, "成本价")
+    cUP = colIndex(loLed, "持仓盈亏额")
+    cSellQ = colIndex(loLed, "卖出量")
+    cSellP = colIndex(loLed, "卖出单价")
+    cRPnl = colIndex(loLed, "已盈亏金额")
+    cAcct = colIndex(loLed, "账号")
+
+
+    Dim arr, n&, i&
+    arr = loLed.DataBodyRange.Value
+    n = UBound(arr, 1)
+
+    ' 聚合
+    Dim agg As Object: Set agg = CreateObject("Scripting.Dictionary")
+    Dim todayQtyByKey As Object: Set todayQtyByKey = CreateObject("Scripting.Dictionary")
+    Dim todayCostAmtByKey As Object: Set todayCostAmtByKey = CreateObject("Scripting.Dictionary")
+
+   
+    Dim acct As String, sym As String, nm As String
+    Dim bq As Double, bp As Double, sq As Double, sp As Double
+    Dim key As String, rowDict As Object
+    Dim rowCost As Double, rowUP As Double, rowRP As Double
+
+    For i = 1 To n
+        acct = Trim$(CStr(arr(i, cAcct))): If acct = "" Then acct = "默认"
+        sym = Trim$(CStr(arr(i, cSym))): If sym = "" Then GoTo NEXT_I
+        nm = Trim$(CStr(arr(i, cName)))
+        bq = NzD(arr(i, cBuyQ)): bp = NzD(arr(i, cBuyP))
+        sq = NzD(arr(i, cSellQ)): sp = NzD(arr(i, cSellP))
+
+        key = acct & "|" & sym
+        If Not agg.Exists(key) Then
+            Dim d As Object: Set d = CreateObject("Scripting.Dictionary")
+            d("Name") = nm
+            d("Qty") = 0#
+            d("SumCostBuy") = 0#
+            d("SumUP") = 0#
+            d("SumRealized") = 0#
+            agg.Add key, d
+        End If
+        Set rowDict = agg(key)
+        If nm <> "" Then rowDict("Name") = nm
+
+        ' 仅“纯买入”计入 Qty 与 成本分子
+        rowCost = NzD(arr(i, cCost))
+        If bq > 0 And bp > 0 And Not (sq > 0 And sp > 0) Then
+            rowDict("Qty") = NzD(rowDict("Qty")) + bq
+            If rowCost <> 0 Then rowDict("SumCostBuy") = NzD(rowDict("SumCostBuy")) + rowCost * bq
+                ' —— 记录“今天买入且未卖出”的数量与成本额（用于新当日盈亏口径）——
+                Dim tVal As Variant
+                tVal = arr(i, cTime)
+                If IsDate(tVal) Then
+                    If DateValue(CDate(tVal)) = Date Then
+                        ' 成本价优先用台账成本价；若为空则退回买入单价
+                        If rowCost = 0 Then rowCost = bp
+                        AddDictD todayQtyByKey, key, bq
+                        AddDictD todayCostAmtByKey, key, rowCost * bq
+                    End If
+                End If
+            
+        End If
+        ' 台账未实现/已实现累加（展示口径）
+        rowUP = NzD(arr(i, cUP)): If rowUP <> 0 Then rowDict("SumUP") = NzD(rowDict("SumUP")) + rowUP
+        rowRP = NzD(arr(i, cRPnl)): If rowRP <> 0 Then rowDict("SumRealized") = NzD(rowDict("SumRealized")) + rowRP
+        
+
+ 
+NEXT_I:
+    Next i
+
+    ' planned 行数（Qty>0）
+    Dim planned As Long, k As Variant
+    For Each k In agg.keys
+        If NzD(agg(k)("Qty")) > 0 Then planned = planned + 1
+    Next k
+
+    ' 容量与 Gap（仅隐藏行）
+    Dim cap As Long: cap = loPos.DataBodyRange.rows.Count
+    If cap <= 0 Then Exit Sub
+    If cap <= Gap Then Gap = Application.WorksheetFunction.Max(0, cap - 1)
+    If planned > cap - Gap Then planned = Application.WorksheetFunction.Max(0, cap - Gap)
+
+    ' 二遍：取价、市值，账户 NAV
+    Dim pxByKey As Object, p0ByKey As Object, mvByKey As Object
+    Set pxByKey = CreateObject("Scripting.Dictionary")
+    Set p0ByKey = CreateObject("Scripting.Dictionary")
+    Set mvByKey = CreateObject("Scripting.Dictionary")
+
+    Dim acctMV As Object: Set acctMV = CreateObject("Scripting.Dictionary")
+    Dim acctBaseCash As Object: Set acctBaseCash = CreateObject("Scripting.Dictionary")
+
+    Dim qty As Double, px As Double, p0 As Double, mv As Double
+    Dim sepPos As Long, acctK As String, symK As String
+
+    For Each k In agg.keys
+        qty = NzD(agg(k)("Qty"))
+        If qty <= 0 Then GoTo NEXT_K
+        sepPos = InStr(1, CStr(k), "|", vbBinaryCompare)
+        acctK = left$(k, sepPos - 1)
+        symK = Mid$(k, sepPos + 1)
+
+        px = NzD(QuotePrice(symK))
+        p0 = NzD(PrevClose(symK))
+        mv = px * qty
+
+        pxByKey(CStr(k)) = px
+        p0ByKey(CStr(k)) = p0
+        mvByKey(CStr(k)) = mv
+        AddDictD acctMV, acctK, mv
+NEXT_K:
+    Next k
+
+    ' 账户基础现金 = Settings 现金 + 净现金流（不四舍五入）
+    Dim a As Variant
+    For Each a In UnionKeys(cashByAcct, acctCF)
+        acctBaseCash(CStr(a)) = NzD(DictGetD(cashByAcct, CStr(a))) + NzD(DictGetD(acctCF, CStr(a)))
+    Next a
+
+    ' —— 计算每个账户的“可用现金”（严格现金余额口径；不四舍五入）
+    ' 可用现金 = 初始资金 + 充钱 - 提款 + 交易净现金流(acctCF)
+    Dim keys As Collection
+    Dim kk As Variant
+    
+    ' 先拿到 cash + dep 的并集
+    Set keys = UnionKeys(cashByAcct, depByAcct)
+    
+    ' 再补充提款字典的 keys
+    If Not wdrByAcct Is Nothing Then
+        For Each kk In wdrByAcct.keys
+            If Not InCollection(keys, CStr(kk)) Then keys.Add kk, CStr(kk)
+        Next kk
+    End If
+    
+    ' 再补充交易现金流字典的 keys
+    If Not acctCF Is Nothing Then
+        For Each kk In acctCF.keys
+            If Not InCollection(keys, CStr(kk)) Then keys.Add kk, CStr(kk)
+        Next kk
+    End If
+    
+    Dim acctKey As Variant
+    Dim initCash As Double, dep As Double, wdr As Double, netCF As Double
+    
+    For Each acctKey In keys
+        initCash = NzD(DictGetD(cashByAcct, CStr(acctKey)))
+        dep = NzD(DictGetD(depByAcct, CStr(acctKey)))
+        wdr = NzD(DictGetD(wdrByAcct, CStr(acctKey)))
+        netCF = NzD(DictGetD(acctCF, CStr(acctKey)))
+        availByAcct(CStr(acctKey)) = initCash + dep - wdr + netCF
+    Next acctKey
+    
+    
+    ' 写出
+    Application.ScreenUpdating = False
+    On Error Resume Next
+    loPos.DataBodyRange.ClearContents
+    On Error GoTo 0
+
+    If planned > 0 Then
+        Dim outArr() As Variant
+        ReDim outArr(1 To planned, 1 To 14)
+
+        Dim rowOut As Long, nmK As String
+        Dim sumCostBuy As Double, sumRealized As Double
+        Dim costPx As Variant, uPnL As Double, uPct As Variant
+        Dim dPnL As Double, dPct As Variant, nav As Double, weight As Variant
+
+        For Each k In agg.keys
+            qty = NzD(agg(k)("Qty"))
+            If qty <= 0 Then GoTo NEXT_W
+
+            sepPos = InStr(1, CStr(k), "|", vbBinaryCompare)
+            acctK = left$(k, sepPos - 1)
+            symK = Mid$(k, sepPos + 1)
+            nmK = CStr(agg(k)("Name"))
+
+            px = NzD(DictGetD(pxByKey, CStr(k)))
+            p0 = NzD(DictGetD(p0ByKey, CStr(k)))
+            mv = NzD(DictGetD(mvByKey, CStr(k)))
+
+            ' 分母 = 该账户所有股票市值总和 + 该账户可用现金（不四舍五入）
+            Dim acctAvail As Double, acctMVsum As Double, denom As Double
+            acctAvail = NzD(DictGetD(availByAcct, acctK))
+            acctMVsum = NzD(DictGetD(acctMV, acctK))
+            denom = acctMVsum + acctAvail
+            If denom > 0 Then weight = mv / denom Else weight = Empty
+
+            sumCostBuy = NzD(agg(k)("SumCostBuy"))
+            sumRealized = NzD(agg(k)("SumRealized"))
+            If qty > 0 Then
+                costPx = (sumCostBuy - sumRealized) / qty
+            Else
+                costPx = Empty
+            End If
+
+            uPnL = NzD(agg(k)("SumUP")) + NzD(agg(k)("SumRealized"))
+            If Not IsEmpty(costPx) And px > 0 And costPx <> 0 Then uPct = (px - costPx) / Abs(costPx) Else uPct = Empty
+
+            ' —— 新当日盈亏口径 ——
+            ' 今日买入部分： (px - 成本价) * 今日买入量
+            ' 非今日部分：   (px - 昨收)   * 非今日量
+            Dim todayQty As Double, todayCostAmt As Double, priorQty As Double
+            todayQty = NzD(DictGetD(todayQtyByKey, CStr(k)))
+            todayCostAmt = NzD(DictGetD(todayCostAmtByKey, CStr(k)))
+            priorQty = qty - todayQty
+            If priorQty < 0 Then priorQty = 0  ' 防御：理论上不会出现
+            
+            dPnL = (px - p0) * priorQty + (px * todayQty - todayCostAmt)
+            
+            ' 当日盈亏比：分母用“非今日昨收市值 + 今日成本额”（更符合你的拆分口径）
+            Dim baseAmt As Double
+            baseAmt = p0 * priorQty + todayCostAmt
+            If baseAmt > 0 Then
+                dPct = dPnL / baseAmt
+            Else
+                dPct = Empty
+            End If
+
+            rowOut = rowOut + 1
+            outArr(rowOut, 1) = symK
+            outArr(rowOut, 2) = nmK
+            outArr(rowOut, 3) = weight
+            outArr(rowOut, 4) = mv
+            outArr(rowOut, 5) = uPnL
+            outArr(rowOut, 6) = uPct
+            outArr(rowOut, 7) = costPx
+            outArr(rowOut, 8) = px
+            outArr(rowOut, 9) = qty
+            outArr(rowOut, 10) = dPnL
+            outArr(rowOut, 11) = dPct
+            outArr(rowOut, 12) = sumRealized
+            outArr(rowOut, 13) = "—"
+            outArr(rowOut, 14) = acctK
+
+            If rowOut = planned Then Exit For
+NEXT_W:
+        Next k
+
+        loPos.DataBodyRange.rows(1).Resize(planned, 14).Value = outArr
+    End If
+
+    ' 显示控制：仅显示前 planned 行 + 底部 Gap 行
+    Dim cap2 As Long: cap2 = loPos.DataBodyRange.rows.Count
+    Dim firstGapRow As Long: firstGapRow = cap2 - Gap + 1
+    If firstGapRow < planned + 1 Then firstGapRow = planned + 1
+
+    loPos.DataBodyRange.EntireRow.Hidden = True
+    If planned > 0 Then loPos.DataBodyRange.rows(1).Resize(planned).EntireRow.Hidden = False
+    If Gap > 0 And firstGapRow <= cap2 Then
+        loPos.DataBodyRange.rows(firstGapRow).Resize(cap2 - firstGapRow + 1).EntireRow.Hidden = False
+        loPos.DataBodyRange.rows(firstGapRow).Resize(cap2 - firstGapRow + 1).ClearContents
+    End If
+
+    ' 百分比列便捷格式（显示格式不影响计算精度）
+    On Error Resume Next
+    If planned > 0 Then
+        loPos.ListColumns("仓位").DataBodyRange.rows(1).Resize(planned).NumberFormat = "0.00%"
+        loPos.ListColumns("持仓盈亏比").DataBodyRange.rows(1).Resize(planned).NumberFormat = "0.00%"
+        loPos.ListColumns("当日盈亏比").DataBodyRange.rows(1).Resize(planned).NumberFormat = "0.00%"
+    End If
+    On Error GoTo 0
+
+    Application.ScreenUpdating = True
+End Sub
+
+' Private Sub BuildTotalSummary(wsP As Worksheet, stateMap As Object, cashByAcct As Object, availByAcct As Object)
+Private Sub BuildTotalSummary(wsP As Worksheet, stateMap As Object, cashByAcct As Object, availByAcct As Object, acctCF As Object)
+
+    ' 初始化变量
+    Dim totalMV As Double, totalPrevMV As Double
+    Dim totalRealized As Double, totalSoldCost As Double
+    Dim totalPositionPnl As Double ' 持仓盈亏额
+    Dim totalPnL As Double, totalPnLRatio As Double
+    Dim initialCash As Double, currentCash As Double
+    Dim totalDayPnL As Double, dayPct As Double
+
+    Dim a As Variant
+
+    initialCash = 0
+    currentCash = 0
+    
+    ' 初始资金合计（不四舍五入）
+    For Each a In cashByAcct.keys
+        initialCash = initialCash + NzD(cashByAcct(a))
+    Next a
+    
+    ' 可用现金合计（不四舍五入）
+    For Each a In availByAcct.keys
+        currentCash = currentCash + NzD(availByAcct(a))
+    Next a
+
+    ' 总市值 / 前一日市值（不四舍五入）
+    Dim k As Variant, st As cstate
+    For Each k In stateMap.keys
+        Set st = stateMap(k)
+        Dim px As Double: px = NzD(QuotePrice(st.Symbol))
+        Dim p0 As Double: p0 = NzD(PrevClose(st.Symbol))
+        If st.qty > 0 Then
+            totalMV = totalMV + (px * st.qty)
+            totalPrevMV = totalPrevMV + (p0 * st.qty)
+        End If
+    Next k
+
+    ' 计算总盈亏额/比、总资产/仓位（不四舍五入）
+    ' totalPnL = totalMV + currentCash - initialCash
+    ' If initialCash > 0 Then totalPnLRatio = totalPnL / initialCash Else totalPnLRatio = 0
+
+' —— 交易净现金流合计（不四舍五入）——
+Dim totalNetCF As Double
+totalNetCF = 0#
+If Not acctCF Is Nothing Then
+    For Each a In acctCF.keys
+        totalNetCF = totalNetCF + NzD(acctCF(a))
+    Next a
+End If
+
+' 计算总盈亏额/比（新口径）：总盈亏 = 总市值 + 交易净现金流合计
+totalPnL = totalMV + totalNetCF
+If initialCash > 0 Then totalPnLRatio = totalPnL / initialCash Else totalPnLRatio = 0
+
+
+    Dim totalAsset As Double
+    totalAsset = totalMV + currentCash
+    Dim totalPos As Double: If totalAsset > 0 Then totalPos = totalMV / totalAsset Else totalPos = 0
+
+    ' 遍历持仓表格并计算：
+    ' 1) 总持仓盈亏额（持仓分析列求和）
+    ' 2) 总当日盈亏额（按你的新要求：=持仓分析各股当日盈亏额总和）
+    Dim loPos As ListObject
+    Set loPos = wsP.ListObjects("tblPositions")
+    If Not loPos Is Nothing Then
+        Dim arr As Variant
+        If Not loPos.DataBodyRange Is Nothing Then
+            arr = loPos.DataBodyRange.Value
+            Dim i As Long
+            Dim idxUP As Long, idxDay As Long
+            idxUP = loPos.ListColumns("持仓盈亏额").Index
+            idxDay = loPos.ListColumns("当日盈亏额").Index
+    
+            For i = 1 To UBound(arr, 1)
+                totalPositionPnl = totalPositionPnl + NzD(arr(i, idxUP))
+                totalDayPnL = totalDayPnL + NzD(arr(i, idxDay))
+            Next i
+        End If
+    End If
+
+    
+    Dim totalPositionPnlRatio As Double
+    If initialCash > 0 Then totalPositionPnlRatio = totalPositionPnl / initialCash Else totalPositionPnlRatio = 0
+
+    ' 当日盈亏额/比（不四舍五入）
+  
+    If initialCash > 0 Then dayPct = totalDayPnL / initialCash Else dayPct = 0
+
+    ' 输出结果到 Portfolio 页（不在公式中 Round；仅用 NumberFormat 控制显示）
+    With wsP
+        .Range("A3").Resize(1, 9).Value = Array( _
+            totalAsset, totalPos, totalMV, totalPnL, totalPnLRatio, _
+            totalPositionPnl, totalPositionPnlRatio, totalDayPnL, dayPct)
+
+        ' 显示格式（不改变单元格真实数值）
+        .Range("B3,E3,G3,I3").NumberFormat = "0.00%"
+        .Range("A3,C3,D3,F3,H3").NumberFormat = "#,##0.00"
+    End With
+End Sub
+
+' ===== 工具函数 =====
+Private Function colIndex(lo As ListObject, headerText As String) As Long
+    Dim i As Long
+    For i = 1 To lo.ListColumns.Count
+        If StrComp(lo.ListColumns(i).name, headerText, vbTextCompare) = 0 Then
+            colIndex = i: Exit Function
+        End If
+    Next i
+    Err.Raise vbObjectError + 1, , "列未找到: " & headerText
+End Function
+
+Private Function NzD(v As Variant, Optional def As Double = 0#) As Double
+    If IsError(v) Or IsEmpty(v) Or Trim$(CStr(v)) = "" Then
+        NzD = def
+    Else
+        NzD = CDbl(v)
+    End If
+End Function
+
+Private Function DictGetD(d As Object, k As String, Optional def As Double = 0#) As Double
+    If d.Exists(k) Then DictGetD = NzD(d(k)) Else DictGetD = def
+End Function
+
+Private Sub AddDictD(d As Object, k As String, v As Double)
+    If d.Exists(k) Then d(k) = NzD(d(k)) + v Else d(k) = v
+End Sub
+
+Private Sub AddAcctCF(acctCF As Object, acct As String, cf As Double)
+    If acctCF.Exists(acct) Then acctCF(acct) = NzD(acctCF(acct)) + cf Else acctCF(acct) = cf
+End Sub
+
+Private Function UnionKeys(a As Object, b As Object) As Collection
+    Dim c As New Collection
+    Dim k As Variant
+
+    If Not a Is Nothing Then
+        For Each k In a.keys
+            c.Add k, CStr(k)
+        Next k
+    End If
+
+    If Not b Is Nothing Then
+        For Each k In b.keys
+            If Not InCollection(c, CStr(k)) Then
+                c.Add k, CStr(k)
+            End If
+        Next k
+    End If
+
+    Set UnionKeys = c
+End Function
+
+Private Function InCollection(c As Collection, key As String) As Boolean
+    On Error GoTo MISS
+    Dim v As Variant: v = c.item(key)
+    InCollection = True: Exit Function
+MISS:
+    InCollection = False
+End Function
+
+' ===== 把账户“可用现金”写回 Settings!tblAccounts 并仅锁该列 =====
+Private Sub WriteAvailableCashToSettings(wsS As Worksheet, availByAcct As Object)
+    On Error GoTo SAFE_EXIT
+    If wsS Is Nothing Then Exit Sub
+
+    Dim lo As ListObject
+    On Error Resume Next
+    Set lo = wsS.ListObjects("tblAccounts")
+    On Error GoTo 0
+    If lo Is Nothing Or lo.DataBodyRange Is Nothing Then Exit Sub
+
+    Dim cAcct&, cAvail&, r As Long, n As Long, arr
+    cAcct = colIndex(lo, "账号")
+    cAvail = colIndex(lo, "可用现金")
+
+    ' 解除保护以便写入
+    On Error Resume Next
+    wsS.Unprotect
+    On Error GoTo 0
+
+    ' 先确保整表解锁（避免历史锁把别的列也锁住）
+    wsS.Cells.Locked = False
+
+    arr = lo.DataBodyRange.Value
+    n = UBound(arr, 1)
+    For r = 1 To n
+        Dim acct As String: acct = Trim$(CStr(arr(r, cAcct)))
+        If acct <> "" Then
+            Dim v As Double: v = NzD(DictGetD(availByAcct, acct)) ' 不四舍五入
+            lo.DataBodyRange.Cells(r, cAvail).Value = v
+        End If
+    Next r
+
+    ' 仅锁定“可用现金”列数据体并保护
+    On Error Resume Next
+    lo.ListColumns(cAvail).DataBodyRange.Locked = True
+    wsS.Protect DrawingObjects:=False, Contents:=True, Scenarios:=False, UserInterfaceOnly:=True
+    On Error GoTo 0
+
+SAFE_EXIT:
+End Sub
+
+

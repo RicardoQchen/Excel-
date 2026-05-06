@@ -1,0 +1,454 @@
+'=== M_Trade：账户加载 / 买入写入 / 开仓筛选 / 买入价查询 / 减仓写回 / 工具 ===
+Option Explicit
+
+
+' 入口：显示“添加交易”窗体
+Public Sub ShowAddTradeForm()
+    ' 如果你之前遇到 MSForms Add 失败，这里用已编译实例更稳
+    UF_AddTrade.Show vbModal
+End Sub
+
+
+' 账户下拉：从 Settings!账号 加载
+Public Sub LoadAccountsToComboBox(cb As Object, Optional wsName As String = "Settings", Optional headerName As String = "账号")
+    Dim arr As Variant, i As Long
+    On Error Resume Next
+    cb.Clear
+    On Error GoTo 0
+
+    arr = GetAccountsFromSettings(wsName, headerName)
+    If IsEmpty(arr) Then
+        cb.AddItem "默认"
+    Else
+        For i = LBound(arr) To UBound(arr)
+            cb.AddItem arr(i)
+        Next
+    End If
+    If cb.ListCount > 0 Then cb.ListIndex = 0
+End Sub
+
+' 从 Settings!账号 列读取所有非空去重账号，兼容表格或普通区域
+Public Function GetAccountsFromSettings(Optional wsName As String = "Settings", Optional headerName As String = "账号") As Variant
+    Dim ws As Worksheet, lo As ListObject, rng As Range
+    Dim colIndex As Long, ur As Range, firstRow As Long, lastCol As Long, lastRow As Long
+    Dim c As Long, r As Range
+
+    On Error Resume Next
+    Set ws = ThisWorkbook.Worksheets(wsName)
+    On Error GoTo 0
+    If ws Is Nothing Then Exit Function
+
+    ' 优先：任意 ListObject 中名为 headerName 的列
+    For Each lo In ws.ListObjects
+        On Error Resume Next
+        colIndex = lo.ListColumns(headerName).Index
+        On Error GoTo 0
+        If colIndex > 0 Then
+            If Not lo.ListColumns(colIndex).DataBodyRange Is Nothing Then
+                Set rng = lo.ListColumns(colIndex).DataBodyRange
+                Exit For
+            End If
+        End If
+    Next lo
+
+    ' 其次：普通区域，搜第一行标题
+    If rng Is Nothing Then
+        Set ur = ws.UsedRange
+        firstRow = ur.Row
+        lastCol = ur.Columns(ur.Columns.Count).Column
+        For c = 1 To lastCol
+            If StrComp(Trim$(CStr(ws.Cells(firstRow, c).Value)), headerName, vbTextCompare) = 0 Then
+                lastRow = ws.Cells(ws.rows.Count, c).End(xlUp).Row
+                If lastRow > firstRow Then
+                    Set rng = ws.Range(ws.Cells(firstRow + 1, c), ws.Cells(lastRow, c))
+                End If
+                Exit For
+            End If
+        Next
+    End If
+    If rng Is Nothing Then Exit Function
+
+    ' 去重收集
+    Dim bag As Collection: Set bag = New Collection
+    Dim v As String
+    On Error Resume Next
+    For Each r In rng.Cells
+        v = Trim$(CStr(r.Value))
+        If Len(v) > 0 Then bag.Add v, UCase$(v)
+    Next
+    On Error GoTo 0
+    If bag.Count = 0 Then Exit Function
+
+    Dim arr() As String, i As Long
+    ReDim arr(1 To bag.Count)
+    For i = 1 To bag.Count: arr(i) = bag(i): Next
+    GetAccountsFromSettings = arr
+End Function
+
+'================== 买入写入（加仓） ==================
+Public Function AddTrade_WriteRow(stockCode As String, buyQty As Double, buyPrice As Double, acct As String) As Boolean
+    On Error GoTo FAIL
+
+    Dim lo As ListObject
+    Set lo = GetLedgerTable("Portfolio", "tblLedger")
+    If lo Is Nothing Then MsgBox "未找到 Portfolio/tblLedger", vbCritical: Exit Function
+
+    ' 列索引（按列名，避免顺序依赖）
+    Dim cTime&, cSym&, cName&, cBq&, cBp&, cSq&, cSp&, cAcct&
+    cTime = GetColIndexSafe(lo, "时间")
+    cSym = GetColIndexSafe(lo, "代码")
+    cName = GetColIndexSafe(lo, "名称")
+    cBq = GetColIndexSafe(lo, "买入量")
+    cBp = GetColIndexSafe(lo, "买入单价")
+    cSq = GetColIndexSafe(lo, "卖出量")
+    cSp = GetColIndexSafe(lo, "卖出单价")
+    cAcct = GetColIndexSafe(lo, "账号")
+
+    If cTime * cSym * cName * cBq * cBp * cAcct = 0 Then
+        MsgBox "必需列缺失：时间/代码/名称/买入量/买入单价/账号", vbCritical
+        Exit Function
+    End If
+
+    ' 名称解析：优先 QuoteField(code, 1)，失败用代码自身
+    Dim nm As String: nm = ResolveStockName(stockCode)
+
+    Dim r As ListRow
+    Set r = lo.ListRows.Add
+    With r.Range
+        .Cells(1, cTime).Value = Date
+        .Cells(1, cSym).Value = stockCode
+        .Cells(1, cName).Value = nm
+        .Cells(1, cBq).Value = buyQty
+        .Cells(1, cBp).Value = buyPrice
+        If cSq > 0 Then .Cells(1, cSq).Value = Empty
+        If cSp > 0 Then .Cells(1, cSp).Value = Empty
+        If cAcct > 0 Then .Cells(1, cAcct).Value = acct
+    End With
+
+    SafeRecalc
+    AddTrade_WriteRow = True
+    Exit Function
+FAIL:
+    MsgBox "写入买入失败：" & Err.Description, vbCritical
+End Function
+
+Private Function ResolveStockName(code As String) As String
+    Dim v As Variant, nm As String
+    On Error Resume Next
+    v = Application.Run("QuoteField", code, 1)
+    On Error GoTo 0
+    If Not IsError(v) Then nm = Trim$(CStr(v))
+    If Len(nm) = 0 Then nm = code
+    ResolveStockName = nm
+End Function
+
+'================== 开仓（未卖出）筛选供减仓页使用 ==================
+' 规则：买入量>0 & 买入单价>0 & 卖出量为空或0 & 卖出单价为空或0
+' 1) 加载持仓“名称”清单
+Public Sub LoadOpenHoldingNames(acct As String, cbHoldName As MSForms.ComboBox)
+    Dim lo As ListObject: Set lo = GetLedgerTable("Portfolio", "tblLedger")
+    On Error Resume Next
+    cbHoldName.Clear
+    On Error GoTo 0
+    If lo Is Nothing Then Exit Sub
+
+    Dim cAcct&, cName&, cBq&, cBp&, cSq&, cSp&
+    cAcct = GetColIndexSafe(lo, "账号")
+    cName = GetColIndexSafe(lo, "名称")
+    cBq = GetColIndexSafe(lo, "买入量")
+    cBp = GetColIndexSafe(lo, "买入单价")
+    cSq = GetColIndexSafe(lo, "卖出量")
+    cSp = GetColIndexSafe(lo, "卖出单价")
+    If cName * cBq * cBp = 0 Then Exit Sub
+
+    Dim dict As Object: Set dict = CreateObject("Scripting.Dictionary")
+    Dim r As Range, vAcct As String, vName As String
+    For Each r In lo.DataBodyRange.rows
+        vName = Trim$(CStr(r.Cells(1, cName).Value))
+        If Len(vName) = 0 Then GoTo CONTINUE_ROW
+
+        vAcct = IIf(cAcct > 0, Trim$(CStr(r.Cells(1, cAcct).Value)), "默认")
+        If StrComp(vAcct, acct, vbTextCompare) <> 0 Then GoTo CONTINUE_ROW
+
+        If IsPositive(r.Cells(1, cBq).Value) And IsPositive(r.Cells(1, cBp).Value) _
+           And IsEmptyOrZero(GetCellVal(r, cSq)) And IsEmptyOrZero(GetCellVal(r, cSp)) Then
+            If Not dict.Exists(vName) Then dict.Add vName, True
+        End If
+CONTINUE_ROW:
+    Next
+
+    Dim k As Variant
+    For Each k In dict.keys
+        cbHoldName.AddItem CStr(k)
+    Next
+End Sub
+
+' 2) 对某个名称加载“购买时间（yyyy-mm-dd）”
+Public Sub LoadOpenBuyTimes(acct As String, nameText As String, cbBuyTime As MSForms.ComboBox)
+    Dim lo As ListObject: Set lo = GetLedgerTable("Portfolio", "tblLedger")
+    On Error Resume Next
+    cbBuyTime.Clear
+    ' 关键：设置两列，第一列显示日期，第二列存隐藏的“行号键”
+    cbBuyTime.ColumnCount = 2
+    cbBuyTime.ColumnWidths = "90;0"   ' 90点宽显示日期；第2列隐藏
+    On Error GoTo 0
+    If lo Is Nothing Then Exit Sub
+
+    Dim cAcct&, cName&, cTime&, cBq&, cBp&, cSq&, cSp&
+    cAcct = GetColIndexSafe(lo, "账号")
+    cName = GetColIndexSafe(lo, "名称")
+    cTime = GetColIndexSafe(lo, "时间")
+    cBq = GetColIndexSafe(lo, "买入量")
+    cBp = GetColIndexSafe(lo, "买入单价")
+    cSq = GetColIndexSafe(lo, "卖出量")
+    cSp = GetColIndexSafe(lo, "卖出单价")
+    If cName * cTime * cBq * cBp = 0 Then Exit Sub
+
+    Dim dict As Object: Set dict = CreateObject("Scripting.Dictionary")
+    Dim r As Range, vAcct As String, vName As String, vDate As Variant, disp As String, idx As Long
+
+    For Each r In lo.DataBodyRange.rows
+        vName = Trim$(CStr(r.Cells(1, cName).Value))
+        If StrComp(vName, nameText, vbTextCompare) <> 0 Then GoTo CONTINUE_ROW
+
+        vAcct = IIf(cAcct > 0, Trim$(CStr(r.Cells(1, cAcct).Value)), "默认")
+        If StrComp(vAcct, acct, vbTextCompare) <> 0 Then GoTo CONTINUE_ROW
+
+        If IsPositive(r.Cells(1, cBq).Value) And IsPositive(r.Cells(1, cBp).Value) _
+           And IsEmptyOrZero(GetCellVal(r, cSq)) And IsEmptyOrZero(GetCellVal(r, cSp)) Then
+
+            vDate = r.Cells(1, cTime).Value
+            If IsDate(vDate) Then
+                disp = Format$(CDate(vDate), "yyyy-mm-dd")
+                ' —— 添加到下拉：第一列显示日期，第二列存该数据行在工作表中的行号（唯一键）
+                cbBuyTime.AddItem disp
+                idx = cbBuyTime.ListCount - 1
+                cbBuyTime.List(idx, 1) = CStr(r.Row)   ' 隐藏列：行号键
+            End If
+        End If
+CONTINUE_ROW:
+    Next
+End Sub
+
+' 3) 查询所选开仓（acct+name+date）的买入单价（用于“显示内容”按钮）
+Public Function GetBuyPrice_OpenLot(acct As String, nameText As String, dateKey As String) As Variant
+    Dim lo As ListObject: Set lo = GetLedgerTable("Portfolio", "tblLedger")
+    If lo Is Nothing Then Exit Function
+
+    Dim cAcct&, cName&, cTime&, cBq&, cBp&, cSq&, cSp&
+    cAcct = GetColIndexSafe(lo, "账号")
+    cName = GetColIndexSafe(lo, "名称")
+    cTime = GetColIndexSafe(lo, "时间")
+    cBq = GetColIndexSafe(lo, "买入量")
+    cBp = GetColIndexSafe(lo, "买入单价")
+    cSq = GetColIndexSafe(lo, "卖出量")
+    cSp = GetColIndexSafe(lo, "卖出单价")
+    If cName * cTime * cBq * cBp = 0 Then Exit Function
+
+    Dim r As Range, vAcct As String, vName As String, vDate As Variant
+    For Each r In lo.DataBodyRange.rows
+        vName = Trim$(CStr(r.Cells(1, cName).Value))
+        If StrComp(vName, nameText, vbTextCompare) <> 0 Then GoTo CONTINUE_ROW
+
+        vAcct = IIf(cAcct > 0, Trim$(CStr(r.Cells(1, cAcct).Value)), "默认")
+        If StrComp(vAcct, acct, vbTextCompare) <> 0 Then GoTo CONTINUE_ROW
+
+        If IsPositive(r.Cells(1, cBq).Value) And IsPositive(r.Cells(1, cBp).Value) _
+           And IsEmptyOrZero(GetCellVal(r, cSq)) And IsEmptyOrZero(GetCellVal(r, cSp)) Then
+            vDate = r.Cells(1, cTime).Value
+            If IsDate(vDate) Then
+                If Format$(CDate(vDate), "yyyy-mm-dd") = dateKey Then
+                    GetBuyPrice_OpenLot = r.Cells(1, cBp).Value
+                    Exit Function
+                End If
+            End If
+        End If
+CONTINUE_ROW:
+    Next
+    ' 没找到返回 Empty
+End Function
+
+' 3-NEW) 按“行号键”直接取买入单价（避免同日多笔冲突）
+Public Function GetBuyPrice_ByRowKey(acct As String, nameText As String, rowKey As Long) As Variant
+    Dim lo As ListObject: Set lo = GetLedgerTable("Portfolio", "tblLedger")
+    If lo Is Nothing Then Exit Function
+
+    Dim cAcct&, cName&, cTime&, cBq&, cBp&, cSq&, cSp&
+    cAcct = GetColIndexSafe(lo, "账号")
+    cName = GetColIndexSafe(lo, "名称")
+    cTime = GetColIndexSafe(lo, "时间")
+    cBq = GetColIndexSafe(lo, "买入量")
+    cBp = GetColIndexSafe(lo, "买入单价")
+    cSq = GetColIndexSafe(lo, "卖出量")
+    cSp = GetColIndexSafe(lo, "卖出单价")
+    If cName * cTime * cBq * cBp = 0 Then Exit Function
+
+    Dim r As Range
+    For Each r In lo.DataBodyRange.rows
+        If r.Row = rowKey Then
+            Dim vAcct As String, vName As String
+            vName = Trim$(CStr(r.Cells(1, cName).Value))
+            vAcct = IIf(cAcct > 0, Trim$(CStr(r.Cells(1, cAcct).Value)), "默认")
+            ' 再次校验账号/名称/开仓状态，保证健壮
+            If StrComp(vAcct, acct, vbTextCompare) = 0 And StrComp(vName, nameText, vbTextCompare) = 0 _
+               And IsPositive(r.Cells(1, cBq).Value) And IsPositive(r.Cells(1, cBp).Value) _
+               And IsEmptyOrZero(GetCellVal(r, cSq)) And IsEmptyOrZero(GetCellVal(r, cSp)) Then
+                GetBuyPrice_ByRowKey = r.Cells(1, cBp).Value
+            End If
+            Exit Function
+        End If
+    Next
+End Function
+
+
+'================== 减仓写回（把卖出单价写入，并把买入量复制到卖出量） ==================
+Public Function ReduceOpenLot_WriteBack(acct As String, nameText As String, dateKey As String, sellPrice As Double) As Boolean
+    On Error GoTo FAIL
+
+    Dim lo As ListObject: Set lo = GetLedgerTable("Portfolio", "tblLedger")
+    If lo Is Nothing Then Exit Function
+
+    Dim cAcct&, cName&, cTime&, cBq&, cBp&, cSq&, cSp&
+    cAcct = GetColIndexSafe(lo, "账号")
+    cName = GetColIndexSafe(lo, "名称")
+    cTime = GetColIndexSafe(lo, "时间")
+    cBq = GetColIndexSafe(lo, "买入量")
+    cBp = GetColIndexSafe(lo, "买入单价")
+    cSq = GetColIndexSafe(lo, "卖出量")
+    cSp = GetColIndexSafe(lo, "卖出单价")
+    If cName * cTime * cBq * cBp * cSq * cSp = 0 Then Exit Function
+
+    Dim r As Range, vAcct As String, vName As String, vDate As Variant, buyQty As Double
+    For Each r In lo.DataBodyRange.rows
+        vName = Trim$(CStr(r.Cells(1, cName).Value))
+        If StrComp(vName, nameText, vbTextCompare) <> 0 Then GoTo CONTINUE_ROW
+
+        vAcct = IIf(cAcct > 0, Trim$(CStr(r.Cells(1, cAcct).Value)), "默认")
+        If StrComp(vAcct, acct, vbTextCompare) <> 0 Then GoTo CONTINUE_ROW
+
+        If IsPositive(r.Cells(1, cBq).Value) And IsPositive(r.Cells(1, cBp).Value) _
+           And IsEmptyOrZero(GetCellVal(r, cSq)) And IsEmptyOrZero(GetCellVal(r, cSp)) Then
+
+            vDate = r.Cells(1, cTime).Value
+            If IsDate(vDate) Then
+                If Format$(CDate(vDate), "yyyy-mm-dd") = dateKey Then
+                    buyQty = CDblSafe(r.Cells(1, cBq).Value)
+                    ' —— 写回卖出 ——
+                    r.Cells(1, cSp).Value = sellPrice   ' 卖出单价 = 输入
+                    r.Cells(1, cSq).Value = buyQty      ' 卖出量 = 买入量
+                    SafeRecalc
+                    ReduceOpenLot_WriteBack = True
+                    Exit Function
+                End If
+            End If
+        End If
+CONTINUE_ROW:
+    Next
+    Exit Function
+
+FAIL:
+    MsgBox "减仓写回失败：" & Err.Description, vbCritical
+End Function
+
+
+Public Function ReduceOpenLot_WriteBack_ByRowKey(acct As String, nameText As String, rowKey As Long, sellPrice As Double) As Boolean
+    On Error GoTo FAIL
+
+    Dim lo As ListObject: Set lo = GetLedgerTable("Portfolio", "tblLedger")
+    If lo Is Nothing Then Exit Function
+
+    Dim cAcct&, cName&, cTime&, cBq&, cBp&, cSq&, cSp&
+    cAcct = GetColIndexSafe(lo, "账号")
+    cName = GetColIndexSafe(lo, "名称")
+    cTime = GetColIndexSafe(lo, "时间")
+    cBq = GetColIndexSafe(lo, "买入量")
+    cBp = GetColIndexSafe(lo, "买入单价")
+    cSq = GetColIndexSafe(lo, "卖出量")
+    cSp = GetColIndexSafe(lo, "卖出单价")
+    If cName * cTime * cBq * cBp * cSq * cSp = 0 Then Exit Function
+
+    Dim r As Range
+    For Each r In lo.DataBodyRange.rows
+        If r.Row = rowKey Then
+            Dim vAcct As String, vName As String, buyQty As Double
+            vName = Trim$(CStr(r.Cells(1, cName).Value))
+            vAcct = IIf(cAcct > 0, Trim$(CStr(r.Cells(1, cAcct).Value)), "默认")
+
+            If StrComp(vAcct, acct, vbTextCompare) = 0 And StrComp(vName, nameText, vbTextCompare) = 0 _
+               And IsPositive(r.Cells(1, cBq).Value) And IsPositive(r.Cells(1, cBp).Value) _
+               And IsEmptyOrZero(GetCellVal(r, cSq)) And IsEmptyOrZero(GetCellVal(r, cSp)) Then
+
+                buyQty = CDblSafe(r.Cells(1, cBq).Value)
+                r.Cells(1, cSp).Value = sellPrice   ' 卖出单价 = 输入
+                r.Cells(1, cSq).Value = buyQty      ' 卖出量 = 买入量（整笔）
+                SafeRecalc
+                ReduceOpenLot_WriteBack_ByRowKey = True
+            End If
+            Exit Function
+        End If
+    Next
+    Exit Function
+
+FAIL:
+    MsgBox "减仓写回失败：" & Err.Description, vbCritical
+End Function
+
+
+'================== 工具函数 ==================
+Public Sub SafeRecalc()
+    On Error Resume Next
+    Application.Run "M_Calc.RecalcAll"
+    On Error GoTo 0
+End Sub
+
+Public Function GetLedgerTable(wsName As String, loName As String) As ListObject
+    Dim ws As Worksheet
+    On Error Resume Next
+    Set ws = ThisWorkbook.Worksheets(wsName)
+    If Not ws Is Nothing Then
+        Set GetLedgerTable = ws.ListObjects(loName)
+    End If
+    On Error GoTo 0
+End Function
+
+Public Function GetColIndexSafe(lo As ListObject, headerText As String) As Long
+    Dim lc As ListColumn
+    For Each lc In lo.ListColumns
+        If StrComp(Trim$(CStr(lc.name)), headerText, vbTextCompare) = 0 Then
+            GetColIndexSafe = lc.Index
+            Exit Function
+        End If
+    Next
+    GetColIndexSafe = 0
+End Function
+
+Private Function IsEmptyOrZero(v As Variant) As Boolean
+    If IsEmpty(v) Then IsEmptyOrZero = True: Exit Function
+    If IsError(v) Then IsEmptyOrZero = True: Exit Function
+    If Len(Trim$(CStr(v))) = 0 Then IsEmptyOrZero = True: Exit Function
+    If IsNumeric(v) Then
+        If CDbl(v) = 0 Then IsEmptyOrZero = True: Exit Function
+    End If
+End Function
+
+Private Function IsPositive(v As Variant) As Boolean
+    On Error Resume Next
+    IsPositive = (IsNumeric(v) And CDbl(v) > 0)
+    On Error GoTo 0
+End Function
+
+Public Function CDblSafe(v As Variant) As Double
+    If IsNumeric(v) Then CDblSafe = CDbl(v) Else CDblSafe = 0#
+End Function
+
+' 取某数据行 r 的第 colIndex 列的值；若列索引<=0 或异常则返回 Empty
+Private Function GetCellVal(ByVal r As Range, ByVal colIndex As Long) As Variant
+    If colIndex <= 0 Then
+        GetCellVal = Empty
+        Exit Function
+    End If
+    On Error Resume Next
+    GetCellVal = r.Cells(1, colIndex).Value
+    On Error GoTo 0
+End Function
+
